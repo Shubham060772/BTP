@@ -86,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "concat", "adafuse", "crossattn", "moefuse"),
+        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "concat", "adafuse", "crossattn", "moefuse", "scorefuse"),
         default=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "concat", "adafuse"),
     )
     parser.add_argument("--resume", action="store_true")
@@ -659,6 +659,81 @@ class FusionModel(nn.Module):
         return (encoded * item_embeddings).sum(-1)
 
 
+class ScoreFusion(nn.Module):
+    """Score-level adaptive fusion of frozen LightGCN and SASRec.
+
+    Each encoder scores items in its own embedding space. A learned router
+    produces per-user blending weights. This avoids the shared-embedding
+    degradation that hurts representation-level fusion.
+    """
+
+    def __init__(self, lightgcn, sasrec, dimension):
+        super().__init__()
+        self.lightgcn = lightgcn
+        self.sasrec = sasrec
+        self.num_users = lightgcn.num_users
+        self.dimension = dimension
+        for p in self.lightgcn.parameters():
+            p.requires_grad_(False)
+        for p in self.sasrec.parameters():
+            p.requires_grad_(False)
+        _linear = nn.Linear(3 * dimension, 1)
+        nn.init.zeros_(_linear.weight)
+        nn.init.zeros_(_linear.bias)
+        self.router = nn.Sequential(_linear, nn.Sigmoid())
+        self.propagated = None
+
+    def cache_graph(self):
+        self.lightgcn.eval()
+        self.sasrec.eval()
+        with torch.no_grad():
+            self.propagated = self.lightgcn.propagate().detach()
+
+    def clear_graph(self):
+        self.propagated = None
+
+    def _encode_alpha(self, users, sequence, length):
+        if self.propagated is None:
+            self.cache_graph()
+        self.lightgcn.eval()
+        self.sasrec.eval()
+        with torch.no_grad():
+            graph_user = self.propagated[users]
+            seq_user = self.sasrec.encode(sequence, length)
+        alpha = self.router(
+            torch.cat([seq_user, graph_user, seq_user * graph_user], dim=-1)
+        )
+        return alpha, graph_user, seq_user
+
+    def forward(self, users, sequence, length, positives, negatives):
+        alpha, graph_user, seq_user = self._encode_alpha(users, sequence, length)
+        with torch.no_grad():
+            graph_pos = self.propagated[self.num_users + positives]
+            graph_neg = self.propagated[self.num_users + negatives]
+            seq_pos = self.sasrec.item(positives + 1)
+            seq_neg = self.sasrec.item(negatives + 1)
+            g_pos = (graph_user * graph_pos).sum(-1)
+            g_neg = (graph_user * graph_neg).sum(-1)
+            s_pos = (seq_user * seq_pos).sum(-1)
+            s_neg = (seq_user * seq_neg).sum(-1)
+        a = alpha.squeeze(-1)
+        pos_score = a * s_pos + (1 - a) * g_pos
+        neg_score = a * s_neg + (1 - a) * g_neg
+        return pos_score, neg_score, alpha
+
+    def score(self, user, items, sequence, length):
+        alpha, graph_user, seq_user = self._encode_alpha(user, sequence, length)
+        with torch.no_grad():
+            graph_scores = (graph_user * self.propagated[self.num_users + items]).sum(-1)
+            seq_scores = (seq_user * self.sasrec.item(items + 1)).sum(-1)
+        a = alpha.squeeze(-1)
+        return a * seq_scores + (1 - a) * graph_scores
+
+    def alpha(self, users, sequence, length):
+        alpha, _, _ = self._encode_alpha(users, sequence, length)
+        return alpha
+
+
 def bpr_loss(user, positive, negative, weight_decay):
     ranking = -F.logsigmoid((user * positive).sum(-1) - (user * negative).sum(-1)).mean()
     regularization = weight_decay * (
@@ -703,7 +778,7 @@ def evaluate(model, data, split, args, candidate_seed):
     if isinstance(model, LightGCN):
         with torch.no_grad():
             propagated = model.propagate()
-    if isinstance(model, (FusionModel, JointHybrid)):
+    if hasattr(model, "cache_graph") and not isinstance(model, LightGCN):
         model.cache_graph()
 
     with torch.no_grad():
@@ -745,7 +820,7 @@ def evaluate(model, data, split, args, candidate_seed):
                 row[f"HR@{k}"] = float(rank <= k)
             per_user[user] = row
 
-    if isinstance(model, (FusionModel, JointHybrid)):
+    if hasattr(model, "clear_graph") and not isinstance(model, LightGCN):
         model.clear_graph()
     aggregate = {
         metric: float(np.mean([row[metric] for row in per_user.values()]))
@@ -841,6 +916,68 @@ def train_model(model, loader, data, args, name, checkpoint, sequence_model):
         )
     else:
         model.load_state_dict({key: value.to(DEVICE) for key, value in best_state.items()})
+    return model
+
+
+def train_score_fusion(model, loader, data, args, name, checkpoint):
+    """Train score-level fusion with frozen encoders — only the router learns."""
+    optimizer = torch.optim.Adam(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=args.learning_rate,
+    )
+    best_score = -1.0
+    best_state = None
+    stale_epochs = 0
+    model.cache_graph()
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total = 0.0
+        batches = 0
+        for batch in loader:
+            users, sequences, lengths, positives, negatives = [
+                t.to(DEVICE) for t in batch
+            ]
+            optimizer.zero_grad(set_to_none=True)
+            pos_score, neg_score, alpha = model(
+                users, sequences, lengths, positives, negatives
+            )
+            loss = -F.logsigmoid(pos_score - neg_score).mean()
+            reg = args.weight_decay * sum(
+                p.square().sum() for p in model.router.parameters()
+            ) / users.size(0)
+            (loss + reg).backward()
+            optimizer.step()
+            total += loss.item()
+            batches += 1
+
+        if epoch % args.eval_every != 0:
+            continue
+        metrics, _ = evaluate(model, data, "validation", args, args.seed + 10_000)
+        model.cache_graph()
+        score = metrics["NDCG@10"]
+        log(f"{name} epoch {epoch:3d}: loss={total/max(batches,1):.5f}, val={metrics}")
+        if score > best_score:
+            best_score = score
+            best_state = {
+                k: v.detach().cpu().clone()
+                for k, v in model.state_dict().items()
+                if k.startswith("router")
+            }
+            torch.save(best_state, checkpoint)
+            stale_epochs = 0
+        else:
+            stale_epochs += args.eval_every
+            if stale_epochs >= args.patience:
+                log(f"{name} early stopping at epoch {epoch}")
+                break
+
+    if best_state is None:
+        raise RuntimeError("no validation checkpoint was produced; lower --eval-every")
+    current = model.state_dict()
+    for k, v in best_state.items():
+        current[k] = v.to(DEVICE)
+    model.load_state_dict(current)
     return model
 
 
@@ -1033,6 +1170,10 @@ def load_checkpoint(model, path, fusion=False):
     state = torch.load(path, map_location=DEVICE, weights_only=True)
     if fusion:
         model.head.load_state_dict({key.removeprefix("head."): value for key, value in state.items()})
+    elif isinstance(model, ScoreFusion):
+        current = model.state_dict()
+        current.update({k: v.to(DEVICE) for k, v in state.items()})
+        model.load_state_dict(current)
     else:
         model.load_state_dict(state)
     return model
@@ -1085,6 +1226,8 @@ def main() -> None:
             return train_lightgcn(model, loader, data, args, key, checkpoint)
         if isinstance(model, JointHybrid):
             return train_joint_model(model, loader, data, args, key, checkpoint)
+        if isinstance(model, ScoreFusion):
+            return train_score_fusion(model, loader, data, args, key, checkpoint)
         return train_model(model, loader, data, args, key, checkpoint, is_sequence)
 
     if "popularity" in args.models:
@@ -1105,10 +1248,10 @@ def main() -> None:
         del mf
 
     needs_graph = any(
-        name in args.models for name in ("lightgcn", "sasgcn", "concat", "adafuse", "crossattn", "moefuse")
+        name in args.models for name in ("lightgcn", "sasgcn", "concat", "adafuse", "crossattn", "moefuse", "scorefuse")
     )
     needs_sequence = any(
-        name in args.models for name in ("sasrec", "sasgcn", "concat", "adafuse", "crossattn", "moefuse")
+        name in args.models for name in ("sasrec", "sasgcn", "concat", "adafuse", "crossattn", "moefuse", "scorefuse")
     )
     lightgcn = None
     sasrec = None
@@ -1220,6 +1363,17 @@ def main() -> None:
         if not alpha_values:
             alpha_values = extract_alphas(moefuse, data, args)
         del moefuse
+
+    if "scorefuse" in args.models:
+        scorefuse = ScoreFusion(lightgcn, sasrec, args.embedding_dim).to(DEVICE)
+        scorefuse = fit_or_load(scorefuse, "scorefuse", sequence_loader, True)
+        results["scorefuse"], per_user_scores["scorefuse"] = evaluate(
+            scorefuse, data, "test", args, args.seed + 20_000
+        )
+        log(f"scorefuse test={results['scorefuse']}")
+        if not alpha_values:
+            alpha_values = extract_alphas(scorefuse, data, args)
+        del scorefuse
 
     payload = {
         "protocol": {
