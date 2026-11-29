@@ -86,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse"),
+        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm"),
         default=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "concat", "adafuse"),
     )
     parser.add_argument("--resume", action="store_true")
@@ -734,6 +734,64 @@ class ScoreFusion(nn.Module):
         return alpha
 
 
+class ScoreFusionNorm(ScoreFusion):
+    """ScoreFusion with per-candidate-set z-normalization.
+
+    During evaluation, normalizes both models' scores across the full candidate
+    set per user. During training, samples a small negative pool per user so
+    normalization has enough items to estimate meaningful statistics.
+    """
+
+    NEG_POOL_SIZE = 19
+
+    def forward(self, users, sequence, length, positives, negatives,
+                neg_pool=None):
+        alpha, graph_user, seq_user = self._encode_alpha(users, sequence, length)
+        with torch.no_grad():
+            g_pos = (graph_user * self.propagated[self.num_users + positives]).sum(-1)
+            g_neg = (graph_user * self.propagated[self.num_users + negatives]).sum(-1)
+            s_pos = (seq_user * self.sasrec.item(positives + 1)).sum(-1)
+            s_neg = (seq_user * self.sasrec.item(negatives + 1)).sum(-1)
+
+            if neg_pool is not None:
+                g_pool = (graph_user.unsqueeze(1)
+                          * self.propagated[self.num_users + neg_pool]).sum(-1)
+                s_pool = (seq_user.unsqueeze(1)
+                          * self.sasrec.item(neg_pool + 1)).sum(-1)
+                g_all = torch.cat([g_pos.unsqueeze(1), g_neg.unsqueeze(1),
+                                   g_pool], dim=1)
+                s_all = torch.cat([s_pos.unsqueeze(1), s_neg.unsqueeze(1),
+                                   s_pool], dim=1)
+            else:
+                g_all = torch.stack([g_pos, g_neg], dim=1)
+                s_all = torch.stack([s_pos, s_neg], dim=1)
+
+            g_std = g_all.std(dim=1, keepdim=True).clamp(min=1e-8)
+            s_std = s_all.std(dim=1, keepdim=True).clamp(min=1e-8)
+            g_all = (g_all - g_all.mean(dim=1, keepdim=True)) / g_std
+            s_all = (s_all - s_all.mean(dim=1, keepdim=True)) / s_std
+            g_pos, g_neg = g_all[:, 0], g_all[:, 1]
+            s_pos, s_neg = s_all[:, 0], s_all[:, 1]
+
+        a = alpha.squeeze(-1)
+        pos_score = a * s_pos + (1 - a) * g_pos
+        neg_score = a * s_neg + (1 - a) * g_neg
+        return pos_score, neg_score, alpha
+
+    def score(self, user, items, sequence, length):
+        alpha, graph_user, seq_user = self._encode_alpha(user, sequence, length)
+        with torch.no_grad():
+            graph_scores = (graph_user
+                            * self.propagated[self.num_users + items]).sum(-1)
+            seq_scores = (seq_user * self.sasrec.item(items + 1)).sum(-1)
+            g_std = graph_scores.std().clamp(min=1e-8)
+            s_std = seq_scores.std().clamp(min=1e-8)
+            graph_scores = (graph_scores - graph_scores.mean()) / g_std
+            seq_scores = (seq_scores - seq_scores.mean()) / s_std
+        a = alpha.squeeze(-1)
+        return a * seq_scores + (1 - a) * graph_scores
+
+
 def bpr_loss(user, positive, negative, weight_decay):
     ranking = -F.logsigmoid((user * positive).sum(-1) - (user * negative).sum(-1)).mean()
     regularization = weight_decay * (
@@ -946,6 +1004,72 @@ def train_score_fusion(model, loader, data, args, name, checkpoint):
             reg = args.weight_decay * sum(
                 p.square().sum() for p in model.router.parameters()
             ) / users.size(0)
+            (loss + reg).backward()
+            optimizer.step()
+            total += loss.item()
+            batches += 1
+
+        if epoch % args.eval_every != 0:
+            continue
+        metrics, _ = evaluate(model, data, "validation", args, args.seed + 10_000)
+        model.cache_graph()
+        score = metrics["NDCG@10"]
+        log(f"{name} epoch {epoch:3d}: loss={total/max(batches,1):.5f}, val={metrics}")
+        if score > best_score:
+            best_score = score
+            best_state = {
+                k: v.detach().cpu().clone()
+                for k, v in model.state_dict().items()
+                if k.startswith("router")
+            }
+            torch.save(best_state, checkpoint)
+            stale_epochs = 0
+        else:
+            stale_epochs += args.eval_every
+            if stale_epochs >= args.patience:
+                log(f"{name} early stopping at epoch {epoch}")
+                break
+
+    if best_state is None:
+        raise RuntimeError("no validation checkpoint was produced; lower --eval-every")
+    current = model.state_dict()
+    for k, v in best_state.items():
+        current[k] = v.to(DEVICE)
+    model.load_state_dict(current)
+    return model
+
+
+def train_score_fusion_norm(model, loader, data, args, name, checkpoint):
+    """Train ScoreFusionNorm with per-user candidate-pool normalization."""
+    optimizer = torch.optim.Adam(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=args.learning_rate,
+    )
+    num_items = data["num_items"]
+    pool_k = model.NEG_POOL_SIZE
+    best_score = -1.0
+    best_state = None
+    stale_epochs = 0
+    model.cache_graph()
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total = 0.0
+        batches = 0
+        for batch in loader:
+            users, sequences, lengths, positives, negatives = [
+                t.to(DEVICE) for t in batch
+            ]
+            B = users.size(0)
+            neg_pool = torch.randint(0, num_items, (B, pool_k), device=DEVICE)
+            optimizer.zero_grad(set_to_none=True)
+            pos_score, neg_score, alpha = model(
+                users, sequences, lengths, positives, negatives, neg_pool
+            )
+            loss = -F.logsigmoid(pos_score - neg_score).mean()
+            reg = args.weight_decay * sum(
+                p.square().sum() for p in model.router.parameters()
+            ) / B
             (loss + reg).backward()
             optimizer.step()
             total += loss.item()
@@ -1229,6 +1353,8 @@ def main() -> None:
             return train_lightgcn(model, loader, data, args, key, checkpoint)
         if isinstance(model, JointHybrid):
             return train_joint_model(model, loader, data, args, key, checkpoint)
+        if isinstance(model, ScoreFusionNorm):
+            return train_score_fusion_norm(model, loader, data, args, key, checkpoint)
         if isinstance(model, ScoreFusion):
             return train_score_fusion(model, loader, data, args, key, checkpoint)
         return train_model(model, loader, data, args, key, checkpoint, is_sequence)
@@ -1251,10 +1377,10 @@ def main() -> None:
         del mf
 
     needs_graph = any(
-        name in args.models for name in ("lightgcn", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse")
+        name in args.models for name in ("lightgcn", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm")
     )
     needs_sequence = any(
-        name in args.models for name in ("sasrec", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse")
+        name in args.models for name in ("sasrec", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm")
     )
     lightgcn = None
     sasrec = None
@@ -1397,6 +1523,17 @@ def main() -> None:
         if not alpha_values:
             alpha_values = extract_alphas(scorefuse, data, args)
         del scorefuse
+
+    if "scorefuse_norm" in args.models:
+        sfn = ScoreFusionNorm(lightgcn, sasrec, args.embedding_dim).to(DEVICE)
+        sfn = fit_or_load(sfn, "scorefuse_norm", sequence_loader, True)
+        results["scorefuse_norm"], per_user_scores["scorefuse_norm"] = evaluate(
+            sfn, data, "test", args, args.seed + 20_000
+        )
+        log(f"scorefuse_norm test={results['scorefuse_norm']}")
+        if not alpha_values:
+            alpha_values = extract_alphas(sfn, data, args)
+        del sfn
 
     payload = {
         "protocol": {
