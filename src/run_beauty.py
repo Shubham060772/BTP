@@ -86,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm"),
+        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "sasgcn_noprop", "sasgcn_gamma_global", "sasgcn_gamma_user", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm"),
         default=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "concat", "adafuse"),
     )
     parser.add_argument("--resume", action="store_true")
@@ -431,6 +431,7 @@ class JointHybrid(nn.Module):
         seq_layers=2,
         graph_enriched=False,
         length_aware=False,
+        gamma_mode="none",
     ):
         super().__init__()
         self.num_users = num_users
@@ -441,6 +442,7 @@ class JointHybrid(nn.Module):
         self.graph_layers = graph_layers
         self.graph_enriched = graph_enriched
         self.length_aware = length_aware
+        self.gamma_mode = gamma_mode
         self.node_embedding = nn.Embedding(num_users + num_items, dimension)
         nn.init.xavier_normal_(self.node_embedding.weight)
         self.sequence_encoder = SharedSASRecEncoder(
@@ -502,6 +504,15 @@ class JointHybrid(nn.Module):
             self.moe_norm = nn.LayerNorm(dimension)
         else:
             raise ValueError(fusion_kind)
+
+        if gamma_mode == "global":
+            self.gamma_param = nn.Parameter(torch.tensor(0.0))
+        elif gamma_mode == "per_user":
+            _gamma_linear = nn.Linear(2 * dimension, 1)
+            nn.init.zeros_(_gamma_linear.weight)
+            nn.init.zeros_(_gamma_linear.bias)
+            self.gamma_linear = _gamma_linear
+
         self.propagated = None
 
     def initialize_from_baselines(self, lightgcn=None, sasrec=None):
@@ -530,9 +541,20 @@ class JointHybrid(nn.Module):
     def clear_graph(self):
         self.propagated = None
 
+    def _apply_gamma(self, sequence_user, graph_user):
+        if self.gamma_mode == "global":
+            return 2.0 * torch.sigmoid(self.gamma_param) * graph_user
+        if self.gamma_mode == "per_user":
+            gamma = 2.0 * torch.sigmoid(
+                self.gamma_linear(torch.cat([sequence_user, graph_user], dim=-1))
+            )
+            return gamma * graph_user
+        return graph_user
+
     def fuse(self, sequence_user, graph_user, length=None):
         if self.fusion_kind == "concat":
-            return self.fusion(torch.cat((sequence_user, graph_user), dim=-1)), None
+            scaled_graph = self._apply_gamma(sequence_user, graph_user)
+            return self.fusion(torch.cat((sequence_user, scaled_graph), dim=-1)), None
 
         if self.fusion_kind == "crossattn":
             tokens = torch.stack([sequence_user, graph_user], dim=1)  # (B, 2, D)
@@ -1377,10 +1399,10 @@ def main() -> None:
         del mf
 
     needs_graph = any(
-        name in args.models for name in ("lightgcn", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm")
+        name in args.models for name in ("lightgcn", "sasgcn", "sasgcn_noprop", "sasgcn_gamma_global", "sasgcn_gamma_user", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm")
     )
     needs_sequence = any(
-        name in args.models for name in ("sasrec", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm")
+        name in args.models for name in ("sasrec", "sasgcn", "sasgcn_noprop", "sasgcn_gamma_global", "sasgcn_gamma_user", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm")
     )
     lightgcn = None
     sasrec = None
@@ -1456,6 +1478,48 @@ def main() -> None:
         )
         log(f"sasgcn_noprop test={results['sasgcn_noprop']}")
         del sasgcn_np
+
+    for gamma_name, gamma_mode in [
+        ("sasgcn_gamma_global", "global"),
+        ("sasgcn_gamma_user", "per_user"),
+    ]:
+        if gamma_name not in args.models:
+            continue
+        gm = JointHybrid(
+            data["num_users"],
+            data["num_items"],
+            args.embedding_dim,
+            args.max_seq_len,
+            adjacency,
+            graph_kind="gcn",
+            fusion_kind="concat",
+            graph_layers=2,
+            seq_layers=args.seq_layers,
+            gamma_mode=gamma_mode,
+        ).to(DEVICE)
+        sasgcn_ckpt = checkpoint_dir / "sasgcn.pt"
+        if sasgcn_ckpt.is_file():
+            log(f"{gamma_name}: initializing from sasgcn checkpoint")
+            load_kwargs = {"map_location": DEVICE}
+            if hasattr(torch.serialization, "add_safe_globals"):
+                load_kwargs["weights_only"] = True
+            sasgcn_state = torch.load(sasgcn_ckpt, **load_kwargs)
+            current = gm.state_dict()
+            loaded = 0
+            for k, v in sasgcn_state.items():
+                if k in current and current[k].shape == v.shape:
+                    current[k] = v.to(DEVICE)
+                    loaded += 1
+            gm.load_state_dict(current)
+            log(f"{gamma_name}: loaded {loaded} params from sasgcn, gamma params zero-init (gamma=1.0)")
+        else:
+            gm.initialize_from_baselines(sasrec=sasrec)
+        gm = fit_or_load(gm, gamma_name, sequence_loader, True)
+        results[gamma_name], per_user_scores[gamma_name] = evaluate(
+            gm, data, "test", args, args.seed + 20_000
+        )
+        log(f"{gamma_name} test={results[gamma_name]}")
+        del gm
 
     alpha_values = {}
     if "adafuse" in args.models:
