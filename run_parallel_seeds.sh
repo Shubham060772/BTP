@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATASET="${1:-book}"
 SEEDS="${SEEDS:-42 123 456 789 1024}"
 DATA="${DATA:-}"
-NUM_GPUS=$(python3 -c "import torch; print(torch.cuda.device_count())" 2>/dev/null || echo "1")
+NUM_GPUS=$(python3 -c "import torch; print(max(torch.cuda.device_count(), 1))" 2>/dev/null || echo "1")
 
 MODELS="${MODELS:-lightgcn sasrec sasgcn adafuse scorefuse}"
 EPOCHS="${EPOCHS:-100}"
