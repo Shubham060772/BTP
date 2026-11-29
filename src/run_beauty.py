@@ -1167,7 +1167,10 @@ def train_lightgcn(model, loader, data, args, name, checkpoint):
 
 
 def load_checkpoint(model, path, fusion=False):
-    state = torch.load(path, map_location=DEVICE, weights_only=True)
+    load_kwargs = {"map_location": DEVICE}
+    if hasattr(torch.serialization, "add_safe_globals"):
+        load_kwargs["weights_only"] = True
+    state = torch.load(path, **load_kwargs)
     if fusion:
         model.head.load_state_dict({key.removeprefix("head."): value for key, value in state.items()})
     elif isinstance(model, ScoreFusion):
