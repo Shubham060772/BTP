@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATASET="${1:-book}"
 SEEDS="${SEEDS:-42 123 456 789 1024}"
 DATA="${DATA:-}"
-NUM_GPUS=$(python3 -c "import torch; print(max(torch.cuda.device_count(), 1))" 2>/dev/null || echo "1")
+NUM_GPUS=$(python -c "import torch; print(max(torch.cuda.device_count(), 1))" 2>/dev/null || echo "1")
 
 MODELS="${MODELS:-lightgcn sasrec sasgcn adafuse scorefuse}"
 EPOCHS="${EPOCHS:-100}"
@@ -65,7 +65,7 @@ run_seed() {
         RESUME_FLAG="--resume"
     fi
 
-    CUDA_VISIBLE_DEVICES=$gpu python3 "$SCRIPT_DIR/src/run_beauty.py" \
+    CUDA_VISIBLE_DEVICES=$gpu python "$SCRIPT_DIR/src/run_beauty.py" \
         $DATA_ARGS \
         --output-dir "$out_dir" \
         --seed "$seed" \
@@ -122,7 +122,7 @@ echo " All seeds complete. Aggregating..."
 echo "============================================"
 
 # Aggregate
-python3 "$SCRIPT_DIR/src/aggregate_beauty_results.py" \
+python "$SCRIPT_DIR/src/aggregate_beauty_results.py" \
     --results-dir "$WORK_DIR/results/$DATASET" \
     --seeds "${SEED_ARRAY[@]}" 2>&1 || echo "Aggregation failed (some seeds may be missing)"
 
@@ -131,7 +131,7 @@ echo ""
 echo "============================================"
 echo " RESULTS"
 echo "============================================"
-python3 -c "
+python -c "
 import json, os
 comp = '$WORK_DIR/results/$DATASET/comparison/comparison.json'
 if os.path.exists(comp):
