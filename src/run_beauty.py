@@ -86,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "concat", "adafuse", "crossattn", "moefuse", "scorefuse"),
+        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse"),
         default=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "concat", "adafuse"),
     )
     parser.add_argument("--resume", action="store_true")
@@ -1251,10 +1251,10 @@ def main() -> None:
         del mf
 
     needs_graph = any(
-        name in args.models for name in ("lightgcn", "sasgcn", "concat", "adafuse", "crossattn", "moefuse", "scorefuse")
+        name in args.models for name in ("lightgcn", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse")
     )
     needs_sequence = any(
-        name in args.models for name in ("sasrec", "sasgcn", "concat", "adafuse", "crossattn", "moefuse", "scorefuse")
+        name in args.models for name in ("sasrec", "sasgcn", "sasgcn_noprop", "concat", "adafuse", "crossattn", "moefuse", "scorefuse")
     )
     lightgcn = None
     sasrec = None
@@ -1310,6 +1310,26 @@ def main() -> None:
         )
         log(f"sasgcn test={results['sasgcn']}")
         del sasgcn
+
+    if "sasgcn_noprop" in args.models:
+        sasgcn_np = JointHybrid(
+            data["num_users"],
+            data["num_items"],
+            args.embedding_dim,
+            args.max_seq_len,
+            adjacency,
+            graph_kind="gcn",
+            fusion_kind="concat",
+            graph_layers=0,
+            seq_layers=args.seq_layers,
+        ).to(DEVICE)
+        sasgcn_np.initialize_from_baselines(sasrec=sasrec)
+        sasgcn_np = fit_or_load(sasgcn_np, "sasgcn_noprop", sequence_loader, True)
+        results["sasgcn_noprop"], per_user_scores["sasgcn_noprop"] = evaluate(
+            sasgcn_np, data, "test", args, args.seed + 20_000
+        )
+        log(f"sasgcn_noprop test={results['sasgcn_noprop']}")
+        del sasgcn_np
 
     alpha_values = {}
     if "adafuse" in args.models:
