@@ -39,6 +39,21 @@ roadmap/data/amazon-book/*
 !roadmap/data/amazon-book/train.txt
 !roadmap/data/amazon-book/test.txt
 !roadmap/data/amazon-book/amazon_book.pkl
+!roadmap/data/amazon-beauty/
+roadmap/data/amazon-beauty/*
+!roadmap/data/amazon-beauty/processed/
+roadmap/data/amazon-beauty/processed/*
+!roadmap/data/amazon-beauty/processed/beauty_5core.pkl
+
+# results/beauty/ — track Beauty outputs
+!results/beauty/
+results/beauty/*
+!results/beauty/seed_*/
+results/beauty/seed_*/*
+!results/beauty/seed_*/summary.json
+!results/beauty/seed_*/checkpoints/
+results/beauty/seed_*/checkpoints/*
+!results/beauty/seed_*/checkpoints/*.pt
 
 # Editor/OS files
 .idea/

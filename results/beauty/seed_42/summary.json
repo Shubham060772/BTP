@@ -1,0 +1,94 @@
+{
+  "protocol": {
+    "dataset": "Amazon Reviews 2023 - All Beauty",
+    "split": "iterative-k-core, temporal leave-two-out",
+    "ranking": "full eligible-item ranking with interacted-item masking",
+    "selection": "validation NDCG@10",
+    "seed": 42,
+    "arguments": {
+      "data": "B:\\projects\\BTP\\roadmap\\data\\amazon-beauty\\processed\\beauty_5core.pkl",
+      "output_dir": "B:\\projects\\BTP\\results\\beauty",
+      "seed": 42,
+      "embedding_dim": 64,
+      "max_seq_len": 50,
+      "batch_size": 512,
+      "epochs": 60,
+      "eval_every": 5,
+      "patience": 15,
+      "learning_rate": 0.001,
+      "weight_decay": 0.0001,
+      "num_negatives": 99,
+      "ranking": "full",
+      "max_train_samples": null,
+      "max_eval_users": null,
+      "models": [
+        "popularity",
+        "mf",
+        "lightgcn",
+        "sasrec",
+        "sasgcn",
+        "concat",
+        "adafuse"
+      ],
+      "resume": false
+    }
+  },
+  "aggregate": {
+    "popularity": {
+      "Recall@10": 0.011857707509881422,
+      "Recall@20": 0.019762845849802372,
+      "NDCG@10": 0.007010694128336298,
+      "NDCG@20": 0.009036976875518882,
+      "HR@10": 0.011857707509881422,
+      "HR@20": 0.019762845849802372
+    },
+    "mf": {
+      "Recall@10": 0.03162055335968379,
+      "Recall@20": 0.06324110671936758,
+      "NDCG@10": 0.01551028492941503,
+      "NDCG@20": 0.023379025791967482,
+      "HR@10": 0.03162055335968379,
+      "HR@20": 0.06324110671936758
+    },
+    "lightgcn": {
+      "Recall@10": 0.019762845849802372,
+      "Recall@20": 0.06719367588932806,
+      "NDCG@10": 0.007175750501129363,
+      "NDCG@20": 0.01913484506266749,
+      "HR@10": 0.019762845849802372,
+      "HR@20": 0.06719367588932806
+    },
+    "sasrec": {
+      "Recall@10": 0.011857707509881422,
+      "Recall@20": 0.023715415019762844,
+      "NDCG@10": 0.006516988972802617,
+      "NDCG@20": 0.009635540619627049,
+      "HR@10": 0.011857707509881422,
+      "HR@20": 0.023715415019762844
+    },
+    "concat": {
+      "Recall@10": 0.015810276679841896,
+      "Recall@20": 0.039525691699604744,
+      "NDCG@10": 0.006930149854635094,
+      "NDCG@20": 0.012787019307886583,
+      "HR@10": 0.015810276679841896,
+      "HR@20": 0.039525691699604744
+    },
+    "sasgcn": {
+      "Recall@10": 0.043478260869565216,
+      "Recall@20": 0.05138339920948617,
+      "NDCG@10": 0.020155516952045975,
+      "NDCG@20": 0.02206709115563004,
+      "HR@10": 0.043478260869565216,
+      "HR@20": 0.05138339920948617
+    },
+    "adafuse": {
+      "Recall@10": 0.011857707509881422,
+      "Recall@20": 0.06719367588932806,
+      "NDCG@10": 0.00403642741593619,
+      "NDCG@20": 0.0182651466857243,
+      "HR@10": 0.011857707509881422,
+      "HR@20": 0.06719367588932806
+    }
+  }
+}
