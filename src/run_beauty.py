@@ -86,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "sasgcn_noprop", "sasgcn_gamma_global", "sasgcn_gamma_user", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm"),
+        choices=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "sasgcn_noprop", "sasgcn_gamma_global", "sasgcn_gamma_user", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm", "adafuse_v1", "adafuse_v2", "adafuse_rg"),
         default=("popularity", "mf", "lightgcn", "sasrec", "sasgcn", "concat", "adafuse"),
     )
     parser.add_argument("--resume", action="store_true")
@@ -502,6 +502,31 @@ class JointHybrid(nn.Module):
             nn.init.zeros_(_router.bias)
             self.router = _router
             self.moe_norm = nn.LayerNorm(dimension)
+        elif fusion_kind == "adafuse_v1":
+            _v1_gate = nn.Linear(2 * dimension, dimension)
+            nn.init.zeros_(_v1_gate.weight)
+            nn.init.zeros_(_v1_gate.bias)
+            self.v1_gate = nn.Sequential(_v1_gate, nn.Sigmoid())
+        elif fusion_kind in ("adafuse_v2", "adafuse_rg"):
+            self.seq_proj = nn.Sequential(
+                nn.Linear(dimension, dimension), nn.LayerNorm(dimension),
+            )
+            self.graph_proj = nn.Sequential(
+                nn.Linear(dimension, dimension), nn.LayerNorm(dimension),
+            )
+            if fusion_kind == "adafuse_v2":
+                _v2_gate = nn.Linear(2 * dimension, dimension)
+                nn.init.zeros_(_v2_gate.weight)
+                nn.init.zeros_(_v2_gate.bias)
+                self.v2_gate = nn.Sequential(_v2_gate, nn.Sigmoid())
+            else:
+                self.rg_gate = nn.Sequential(
+                    nn.Linear(4 * dimension, dimension),
+                    nn.GELU(),
+                    nn.Linear(dimension, dimension),
+                    nn.Sigmoid(),
+                )
+                self.rg_norm = nn.LayerNorm(dimension)
         else:
             raise ValueError(fusion_kind)
 
@@ -578,6 +603,23 @@ class JointHybrid(nn.Module):
             fused = (weights.unsqueeze(-1) * expert_out).sum(dim=1)  # (B, D)
             fused = self.moe_norm(fused + graph_user)
             return fused, weights[:, :1]
+
+        if self.fusion_kind == "adafuse_v1":
+            alpha = self.v1_gate(torch.cat([sequence_user, graph_user], dim=-1))
+            return alpha * sequence_user + (1 - alpha) * graph_user, alpha.mean(dim=-1, keepdim=True)
+
+        if self.fusion_kind == "adafuse_v2":
+            z_s = self.seq_proj(sequence_user)
+            z_g = self.graph_proj(graph_user)
+            alpha = self.v2_gate(torch.cat([z_s, z_g], dim=-1))
+            return alpha * z_s + (1 - alpha) * z_g, alpha.mean(dim=-1, keepdim=True)
+
+        if self.fusion_kind == "adafuse_rg":
+            z_s = self.seq_proj(sequence_user)
+            z_g = self.graph_proj(graph_user)
+            features = torch.cat([z_s, z_g, z_s * z_g, torch.abs(z_s - z_g)], dim=-1)
+            alpha = self.rg_gate(features)
+            return self.rg_norm(z_s + alpha * z_g), alpha.mean(dim=-1, keepdim=True)
 
         # Gate fusion (AdaFuse)
         alpha = self.fusion(
@@ -1399,10 +1441,10 @@ def main() -> None:
         del mf
 
     needs_graph = any(
-        name in args.models for name in ("lightgcn", "sasgcn", "sasgcn_noprop", "sasgcn_gamma_global", "sasgcn_gamma_user", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm")
+        name in args.models for name in ("lightgcn", "sasgcn", "sasgcn_noprop", "sasgcn_gamma_global", "sasgcn_gamma_user", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm", "adafuse_v1", "adafuse_v2", "adafuse_rg")
     )
     needs_sequence = any(
-        name in args.models for name in ("sasrec", "sasgcn", "sasgcn_noprop", "sasgcn_gamma_global", "sasgcn_gamma_user", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm")
+        name in args.models for name in ("sasrec", "sasgcn", "sasgcn_noprop", "sasgcn_gamma_global", "sasgcn_gamma_user", "concat", "adafuse", "crossattn", "moefuse", "scorefuse", "scorefuse_norm", "adafuse_v1", "adafuse_v2", "adafuse_rg")
     )
     lightgcn = None
     sasrec = None
@@ -1576,6 +1618,44 @@ def main() -> None:
         if not alpha_values:
             alpha_values = extract_alphas(moefuse, data, args)
         del moefuse
+
+    for af_name, af_fusion in [
+        ("adafuse_v1", "adafuse_v1"),
+        ("adafuse_v2", "adafuse_v2"),
+        ("adafuse_rg", "adafuse_rg"),
+    ]:
+        if af_name not in args.models:
+            continue
+        af = JointHybrid(
+            data["num_users"], data["num_items"], args.embedding_dim, args.max_seq_len,
+            adjacency, graph_kind="gcn", fusion_kind=af_fusion, graph_layers=2,
+            seq_layers=args.seq_layers,
+        ).to(DEVICE)
+        sasgcn_ckpt = checkpoint_dir / "sasgcn.pt"
+        if sasgcn_ckpt.is_file():
+            log(f"{af_name}: initializing shared params from sasgcn checkpoint")
+            load_kwargs = {"map_location": DEVICE}
+            if hasattr(torch.serialization, "add_safe_globals"):
+                load_kwargs["weights_only"] = True
+            sasgcn_state = torch.load(sasgcn_ckpt, **load_kwargs)
+            current = af.state_dict()
+            loaded = 0
+            for k, v in sasgcn_state.items():
+                if k in current and current[k].shape == v.shape:
+                    current[k] = v.to(DEVICE)
+                    loaded += 1
+            af.load_state_dict(current)
+            log(f"{af_name}: loaded {loaded} shared params, fusion params randomly init")
+        else:
+            af.initialize_from_baselines(sasrec=sasrec)
+        af = fit_or_load(af, af_name, sequence_loader, True)
+        results[af_name], per_user_scores[af_name] = evaluate(
+            af, data, "test", args, args.seed + 20_000
+        )
+        log(f"{af_name} test={results[af_name]}")
+        if not alpha_values:
+            alpha_values = extract_alphas(af, data, args)
+        del af
 
     if "scorefuse" in args.models:
         scorefuse = ScoreFusion(lightgcn, sasrec, args.embedding_dim).to(DEVICE)
