@@ -1,0 +1,14 @@
+{
+  "model": "sasgcn_150ep_control",
+  "seed": 42,
+  "init_from": "results/book/seed_42/checkpoints/sasgcn.pt",
+  "extra_epochs": 50,
+  "test": {
+    "Recall@10": 0.7729250175725223,
+    "Recall@20": 0.8860350690552632,
+    "NDCG@10": 0.5190928706798191,
+    "NDCG@20": 0.5478361605496436,
+    "HR@10": 0.7729250175725223,
+    "HR@20": 0.8860350690552632
+  }
+}
