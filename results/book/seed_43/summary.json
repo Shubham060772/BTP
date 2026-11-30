@@ -1,0 +1,65 @@
+{
+  "protocol": {
+    "dataset": "Amazon-Book (LightGCN format, synthetic sequence order)",
+    "split": "pre-split train/test, last-train-item validation, position-order sequence",
+    "ranking": "1 positive + 99 fixed sampled negatives",
+    "selection": "validation NDCG@10",
+    "seed": 43,
+    "arguments": {
+      "data": "roadmap/data/amazon-book/amazon_book.pkl",
+      "output_dir": "results/book",
+      "seed": 43,
+      "embedding_dim": 64,
+      "max_seq_len": 50,
+      "batch_size": 4096,
+      "num_workers": 0,
+      "epochs": 100,
+      "eval_every": 10,
+      "patience": 30,
+      "learning_rate": 0.001,
+      "weight_decay": 0.0001,
+      "num_negatives": 99,
+      "ranking": "sampled",
+      "max_train_samples": null,
+      "max_eval_users": null,
+      "models": [
+        "lightgcn",
+        "sasrec",
+        "sasgcn_noprop"
+      ],
+      "resume": true,
+      "alpha_reg": 0.0,
+      "graph_loss_weight": 0.0,
+      "seq_layers": 2,
+      "graph_enriched": false,
+      "length_aware": false,
+      "pretrain_epochs": 50
+    }
+  },
+  "aggregate": {
+    "lightgcn": {
+      "Recall@10": 0.5209255494975209,
+      "Recall@20": 0.6756017401546381,
+      "NDCG@10": 0.3180325997769586,
+      "NDCG@20": 0.3569692676378123,
+      "HR@10": 0.5209255494975209,
+      "HR@20": 0.6756017401546381
+    },
+    "sasrec": {
+      "Recall@10": 0.693326241000019,
+      "Recall@20": 0.8293280647428712,
+      "NDCG@10": 0.4445981841594,
+      "NDCG@20": 0.4790935886551841,
+      "HR@10": 0.693326241000019,
+      "HR@20": 0.8293280647428712
+    },
+    "sasgcn_noprop": {
+      "Recall@10": 0.3459982142517905,
+      "Recall@20": 0.4847356522730295,
+      "NDCG@10": 0.19773939362530651,
+      "NDCG@20": 0.23262876062224366,
+      "HR@10": 0.3459982142517905,
+      "HR@20": 0.4847356522730295
+    }
+  }
+}
