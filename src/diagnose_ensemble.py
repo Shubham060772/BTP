@@ -61,6 +61,9 @@ def parse_args():
     p.add_argument("--ranking", choices=("full", "sampled"), default="sampled")
     p.add_argument("--max-eval-users", type=int, default=None)
     p.add_argument("--split", choices=("validation", "test"), default="validation")
+    p.add_argument("--sasgcn-alt-dir", type=Path, default=None,
+                    help="Checkpoint dir for a 2nd SASGCN (different seed) "
+                         "to test ensemble diversity vs expert complementarity.")
     return p.parse_args()
 
 
@@ -266,6 +269,16 @@ def main():
     sasgcn.load_state_dict(torch.load(args.checkpoint_dir / "sasgcn.pt", **load_kwargs))
     models["sasgcn"] = sasgcn
 
+    if args.sasgcn_alt_dir:
+        log("loading SASGCN-alt (different seed) for diversity control")
+        sasgcn_alt = JointHybrid(
+            data["num_users"], data["num_items"], args.embedding_dim, args.max_seq_len,
+            adjacency, graph_kind="gcn", fusion_kind="concat", graph_layers=2, seq_layers=2,
+        ).to(DEVICE)
+        sasgcn_alt.load_state_dict(
+            torch.load(args.sasgcn_alt_dir / "sasgcn.pt", **load_kwargs))
+        models["sasgcn_alt"] = sasgcn_alt
+
     log(f"collecting scores on {args.split} split")
     records = collect_all_scores(models, data, args)
     log(f"scored {len(records)} users")
@@ -293,6 +306,16 @@ def main():
 
     log("rank change analysis (SASGCN + LightGCN)")
     lg_ranks = rank_change_analysis(records, "sasgcn", "lightgcn", float(best_lg[0]))
+
+    # SASGCN + SASGCN-alt diversity control (if available)
+    alt_sweep = None
+    alt_ranks = None
+    if "sasgcn_alt" in records[next(iter(records))]:
+        log("sweeping SASGCN + SASGCN-alt (diversity control)")
+        alt_sweep = sweep_blend(records, "sasgcn", "sasgcn_alt", lambdas)
+        best_alt = max(alt_sweep.items(), key=lambda x: x[1]["NDCG@10"])
+        log(f"  best λ={best_alt[0]}, NDCG@10={best_alt[1]['NDCG@10']:.4f}")
+        alt_ranks = rank_change_analysis(records, "sasgcn", "sasgcn_alt", float(best_alt[0]))
 
     log("three-way blend sweep")
     three_way = three_way_sweep(records)
@@ -326,12 +349,41 @@ def main():
         print(f"{lam:<8} {m['NDCG@10']:>10.4f} {m['NDCG@20']:>10.4f} "
               f"{m['Recall@10']:>10.4f}{marker}")
 
+    if alt_sweep is not None:
+        print("\n" + "=" * 70)
+        print(f"SASGCN + SASGCN-alt DIVERSITY CONTROL ({args.split})")
+        print("=" * 70)
+        print(f"{'Lambda':<8} {'NDCG@10':>10} {'NDCG@20':>10} {'Recall@10':>10}")
+        print("-" * 40)
+        for lam, m in sorted(alt_sweep.items(), key=lambda x: float(x[0])):
+            marker = " <-" if lam == best_alt[0] else ""
+            print(f"{lam:<8} {m['NDCG@10']:>10.4f} {m['NDCG@20']:>10.4f} "
+                  f"{m['Recall@10']:>10.4f}{marker}")
+        print(f"\nRank changes at λ={alt_ranks['lambda']}:")
+        print(f"  Rescues: {alt_ranks['rescues']}, Losses: {alt_ranks['losses']}, "
+              f"Net: {alt_ranks['net_rescues']}")
+
     print("\n" + "=" * 70)
     print("THREE-WAY BLEND (top 5)")
     print("=" * 70)
     for entry in three_way["grid"][:5]:
         print(f"  a_sasrec={entry['a_sasrec']:.2f}, b_lightgcn={entry['b_lightgcn']:.2f} "
               f"→ NDCG@10={entry['NDCG@10']:.4f}")
+
+    # Comparison summary
+    print("\n" + "=" * 70)
+    print("EXPERT COMPLEMENTARITY COMPARISON")
+    print("=" * 70)
+    print(f"  SASGCN + SASRec     best λ={best_sr[0]}: NDCG@10={best_sr[1]['NDCG@10']:.4f}")
+    print(f"  SASGCN + LightGCN   best λ={best_lg[0]}: NDCG@10={best_lg[1]['NDCG@10']:.4f}")
+    if alt_sweep is not None:
+        print(f"  SASGCN + SASGCN-alt  best λ={best_alt[0]}: NDCG@10={best_alt[1]['NDCG@10']:.4f}")
+        sr_gain = best_sr[1]["NDCG@10"] - best_alt[1]["NDCG@10"]
+        print(f"\n  SASRec gain over diversity baseline: {sr_gain:+.4f}")
+        if sr_gain > 0.005:
+            print("  → SASRec provides TRUE complementarity beyond ensemble diversity")
+        else:
+            print("  → Gain is mostly from ensemble diversity, not expert complementarity")
 
     output = args.output or (args.checkpoint_dir.parent / "ensemble_diagnosis.json")
     payload = {
@@ -344,6 +396,10 @@ def main():
         "rank_change_lightgcn": lg_ranks,
         "three_way": three_way,
     }
+    if alt_sweep is not None:
+        payload["sasgcn_sasgcn_alt_sweep"] = alt_sweep
+        payload["best_sasgcn_alt"] = {"lambda": best_alt[0], **best_alt[1]}
+        payload["rank_change_sasgcn_alt"] = alt_ranks
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("w") as f:
         json.dump(payload, f, indent=2)

@@ -92,16 +92,32 @@ def compute_item_popularity(data):
     return pop
 
 
-def precompute_scores(sasgcn, sasrec, data, args, split):
+def _score_model(model, user_t, items_t, seq_t, len_t, propagated=None):
+    """Score items with any model type, handling LightGCN's different API."""
+    from run_beauty import LightGCN
+    if isinstance(model, LightGCN):
+        return model.score(user_t, items_t, propagated=propagated)
+    return model.score(user_t, items_t, seq_t, len_t)
+
+
+def precompute_scores(sasgcn, expert, data, args, split):
     """Score every user's candidates with both frozen experts."""
+    from run_beauty import LightGCN
     candidate_seed = args.seed + (10_000 if split == "validation" else 20_000)
     users = evaluation_users(data, args.max_eval_users, candidate_seed)
     all_known = known_items(data)
     item_pop = compute_item_popularity(data)
 
     sasgcn.eval()
-    sasrec.eval()
+    expert.eval()
     sasgcn.cache_graph()
+    if hasattr(expert, "cache_graph"):
+        expert.cache_graph()
+
+    expert_prop = None
+    if isinstance(expert, LightGCN):
+        with torch.no_grad():
+            expert_prop = expert.propagate()
 
     records = {}
     with torch.no_grad():
@@ -130,7 +146,8 @@ def precompute_scores(sasgcn, sasrec, data, args, split):
             len_t = torch.tensor([length], device=DEVICE)
 
             g_raw = sasgcn.score(user_t, items_t, seq_t, len_t).cpu()
-            s_raw = sasrec.score(user_t, items_t, seq_t, len_t).cpu()
+            s_raw = _score_model(expert, user_t, items_t, seq_t, len_t,
+                                 propagated=expert_prop).cpu()
 
             g_std = (g_raw - g_raw.mean()) / g_raw.std().clamp(min=1e-8)
             s_std = (s_raw - s_raw.mean()) / s_raw.std().clamp(min=1e-8)
@@ -152,6 +169,8 @@ def precompute_scores(sasgcn, sasrec, data, args, split):
                 log(f"  scored {i+1}/{len(users)} users ({split})")
 
     sasgcn.clear_graph()
+    if hasattr(expert, "clear_graph"):
+        expert.clear_graph()
     return records
 
 
@@ -382,9 +401,15 @@ def parse_args():
     p.add_argument("--num-negatives", type=int, default=99)
     p.add_argument("--ranking", choices=("full", "sampled"), default="sampled")
     p.add_argument("--max-eval-users", type=int, default=None)
+    p.add_argument("--expert", choices=("sasrec", "lightgcn", "sasgcn_alt"),
+                    default="sasrec",
+                    help="Second expert to blend with SASGCN. "
+                         "'sasgcn_alt' loads a 2nd SASGCN from --expert-dir.")
+    p.add_argument("--expert-dir", type=Path, default=None,
+                    help="Checkpoint dir for sasgcn_alt (different seed).")
     # Gate-specific
     p.add_argument("--base-lambda", type=float, default=None,
-                    help="Starting SASRec weight. If None, found by sweep.")
+                    help="Starting expert weight. If None, found by sweep.")
     p.add_argument("--gate-hidden", type=int, default=16)
     p.add_argument("--gate-lr", type=float, default=1e-3)
     p.add_argument("--gate-epochs", type=int, default=200)
@@ -408,24 +433,43 @@ def main():
     if hasattr(torch.serialization, "add_safe_globals"):
         load_kwargs["weights_only"] = True
 
-    log("loading SASRec checkpoint")
-    sasrec = SASRec(data["num_items"], args.embedding_dim, args.max_seq_len).to(DEVICE)
-    sasrec.load_state_dict(torch.load(args.checkpoint_dir / "sasrec.pt", **load_kwargs))
-
-    log("loading SASGCN checkpoint")
+    log("loading SASGCN checkpoint (base expert)")
     sasgcn = JointHybrid(
         data["num_users"], data["num_items"], args.embedding_dim, args.max_seq_len,
         adjacency, graph_kind="gcn", fusion_kind="concat", graph_layers=2, seq_layers=2,
     ).to(DEVICE)
     sasgcn.load_state_dict(torch.load(args.checkpoint_dir / "sasgcn.pt", **load_kwargs))
 
+    if args.expert == "sasrec":
+        log("loading SASRec checkpoint (second expert)")
+        expert = SASRec(data["num_items"], args.embedding_dim, args.max_seq_len).to(DEVICE)
+        expert.load_state_dict(torch.load(args.checkpoint_dir / "sasrec.pt", **load_kwargs))
+        expert_name = "sasrec"
+    elif args.expert == "lightgcn":
+        from run_beauty import LightGCN
+        log("loading LightGCN checkpoint (second expert)")
+        expert = LightGCN(data["num_users"], data["num_items"], args.embedding_dim,
+                          adjacency).to(DEVICE)
+        expert.load_state_dict(torch.load(args.checkpoint_dir / "lightgcn.pt", **load_kwargs))
+        expert_name = "lightgcn"
+    elif args.expert == "sasgcn_alt":
+        if args.expert_dir is None:
+            raise ValueError("--expert-dir required for sasgcn_alt")
+        log(f"loading SASGCN-alt from {args.expert_dir} (diversity control)")
+        expert = JointHybrid(
+            data["num_users"], data["num_items"], args.embedding_dim, args.max_seq_len,
+            adjacency, graph_kind="gcn", fusion_kind="concat", graph_layers=2, seq_layers=2,
+        ).to(DEVICE)
+        expert.load_state_dict(torch.load(args.expert_dir / "sasgcn.pt", **load_kwargs))
+        expert_name = "sasgcn_alt"
+
     # --- Precompute scores on both splits ---
-    log("precomputing expert scores (validation split — gate training)")
-    val_records = precompute_scores(sasgcn, sasrec, data, args, "validation")
+    log(f"precomputing scores: SASGCN + {expert_name} (validation)")
+    val_records = precompute_scores(sasgcn, expert, data, args, "validation")
     log(f"  {len(val_records)} users scored")
 
-    log("precomputing expert scores (test split — gate evaluation)")
-    test_records = precompute_scores(sasgcn, sasrec, data, args, "test")
+    log(f"precomputing scores: SASGCN + {expert_name} (test)")
+    test_records = precompute_scores(sasgcn, expert, data, args, "test")
     log(f"  {len(test_records)} users scored")
 
     # --- Find base lambda ---
@@ -468,9 +512,9 @@ def main():
     # --- Standalone model baselines on test ---
     log("standalone baselines on test:")
     sasgcn_ndcg = fixed_lambda_eval(test_records, 0.0)
-    sasrec_ndcg = fixed_lambda_eval(test_records, 1.0)
+    expert_ndcg = fixed_lambda_eval(test_records, 1.0)
     log(f"  SASGCN (lambda=0): {sasgcn_ndcg:.4f}")
-    log(f"  SASRec (lambda=1): {sasrec_ndcg:.4f}")
+    log(f"  {expert_name} (lambda=1): {expert_ndcg:.4f}")
 
     # --- Analysis by user activity ---
     log("analysis by user activity quartile:")
@@ -490,7 +534,7 @@ def main():
     print(f"{'Model':<30} {'Test NDCG@10':>12} {'Test NDCG@20':>12} {'Recall@10':>12}")
     print("-" * 70)
     print(f"{'SASGCN (standalone)':<30} {sasgcn_ndcg:>12.4f}")
-    print(f"{'SASRec (standalone)':<30} {sasrec_ndcg:>12.4f}")
+    print(f"{expert_name + ' (standalone)':<30} {expert_ndcg:>12.4f}")
     print(f"{'Fixed blend (lambda=' + str(base_lambda) + ')':<30} {test_fixed:>12.4f}")
     print(f"{'Adaptive gate':<30} {test_metrics['NDCG@10']:>12.4f} "
           f"{test_metrics['NDCG@20']:>12.4f} {test_metrics['Recall@10']:>12.4f}")
@@ -510,8 +554,10 @@ def main():
               f"NDCG@10={stats['NDCG@10']:.4f}  {bar}")
 
     # --- Save ---
-    output = args.output or (args.checkpoint_dir.parent / "adaptive_gate.json")
+    suffix = f"_gate_{expert_name}"
+    output = args.output or (args.checkpoint_dir.parent / f"adaptive{suffix}.json")
     payload = {
+        "expert": expert_name,
         "base_lambda": base_lambda,
         "gate_params": sum(p.numel() for p in gate.parameters()),
         "val_best_ndcg10": best_val,
@@ -524,7 +570,7 @@ def main():
     with output.open("w") as f:
         json.dump(payload, f, indent=2)
 
-    ckpt_path = args.checkpoint_dir / "adaptive_gate.pt"
+    ckpt_path = args.checkpoint_dir / f"adaptive{suffix}.pt"
     torch.save(gate.state_dict(), ckpt_path)
     log(f"saved results to {output}")
     log(f"saved gate checkpoint to {ckpt_path}")
